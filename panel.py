@@ -1,5 +1,4 @@
 import ctypes
-import getpass
 import hmac
 import html
 import json
@@ -8,7 +7,6 @@ import re
 import secrets
 import socket
 import ssl
-import sys
 import subprocess
 import time
 from http.client import HTTPException
@@ -90,7 +88,7 @@ class Telegram:
         except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
             raise network_error(exc) from None
 
-    def startup_call(self, method, **fields):
+    def startup_call(self, method, report=print, **fields):
         # Only startup operations are retried. Never replay a PC command.
         for attempt in range(1, 4):
             try:
@@ -99,7 +97,7 @@ class Telegram:
                 if not exc.retryable or attempt == 3:
                     raise
                 delay = max(exc.delay, 3 * attempt)
-                print(f"{exc} Повтор {attempt + 1}/3 через {delay} с.", flush=True)
+                report(f"{exc} Повтор {attempt + 1}/3 через {delay} с.")
                 time.sleep(delay)
 
 
@@ -107,13 +105,12 @@ HOME = [
     [("Приложения", "apps"), ("Сайты · Firefox", "sites")],
     [("Громкость", "volume"), ("Яркость", "light")],
     [("Bluetooth", "bluetooth"), ("Питание", "power")],
-    [("Подсказки", "help")],
 ]
 BACK = [("‹ В меню", "home")]
 HEADINGS = {"sites": "Сайты · Firefox", "newsite": "Добавить сайт", "choose": "Приложения из «Пуска»",
             "apps": "Приложения", "volume": "Громкость", "light": "Яркость",
-            "bluetooth": "Bluetooth", "power": "Питание", "help": "Подсказки",
-            "happ": "VPN для бота в Happ", "confirm": "Выключить компьютер?", "home": "Пульт ПК"}
+            "bluetooth": "Bluetooth", "power": "Питание", 
+            "confirm": "Выключить компьютер?", "home": "ПКПульт"}
 
 
 def process_path():
@@ -121,19 +118,6 @@ def process_path():
     buffer = ctypes.create_unicode_buffer(32768)
     length = ctypes.windll.kernel32.GetModuleFileNameW(None, buffer, len(buffer))
     return Path(buffer.value) if 0 < length < len(buffer) else Path(sys.executable)
-
-
-def happ_guide():
-    image = process_path()
-    return (
-        "1. На ПК откройте Happ → Настройки → Настройки прокси для приложений. "
-        "Выберите режим, в котором только отмеченные приложения идут через прокси. "
-        "Режим «напрямую» выводит отмеченные программы из VPN.\n\n"
-        f"2. Нажмите «Добавить» → «Выбрать…» и укажите файл процесса бота:\n{image}\n"
-        f"Также можно выбрать {image.name} из списка запущенных процессов. PID сейчас {os.getpid()}.\n\n"
-        "3. Сохраните список и переподключите Happ. Оставьте выбранный режим и отправьте /start боту. "
-        "Если появилось меню, бот снова на связи. Маршрут можно проверить в журнале подключений Happ."
-    )
 
 
 def menu_page(entries, page, section):
@@ -153,7 +137,8 @@ def menu_page(entries, page, section):
 
 
 class Panel:
-    def __init__(self, api, owner_file, apps):
+    def __init__(self, api, owner_file, apps, report=print):
+        self.report = report
         self.api = api
         self.owner_file = owner_file
         self.owner = int(owner_file.read_text()) if owner_file.exists() else None
@@ -177,7 +162,7 @@ class Panel:
         if self.owner is None and time.monotonic() >= self.pin_expires:
             self.pin = secrets.token_hex(7)
             self.pin_expires = time.monotonic() + 600
-            print(f"Для привязки отправьте своему боту:  /pair {self.pin}", flush=True)
+            self.report(f"Для привязки отправьте своему боту:  /pair {self.pin}")
 
     def send(self, chat, text):
         return self.api.call("sendMessage", chat_id=chat, text=text)
@@ -187,14 +172,6 @@ class Panel:
         if section == "home":
             description = "Выберите, чем управлять."
             rows = HOME
-        elif section == "help":
-            description = ("Кнопка «‹ В меню» возвращает на главный экран. Команда /start открывает новую панель.\n\n"
-                           "Команды работают, пока ПК включён, подключён к интернету и окно бота открыто.")
-            description += "\n\n/open https://www.mozilla.org — открыть ссылку в Firefox. " \
-                           "/addsite — сохранить сайт. /addapp — выбрать приложение."
-            rows = [[("Настроить VPN в Happ", "happ")]]
-        elif section == "happ":
-            description = happ_guide()
         elif section == "apps":
             description = "Нажмите название для запуска на ПК."
             entries = [(name, f"app/{i}") for i, (name, _) in enumerate(self.apps)]
@@ -245,7 +222,8 @@ class Panel:
         buttons = {nonce + ":" + action: action for row in rows for _, action in row}
         markup = {"inline_keyboard": [[{"text": label, "callback_data": nonce + ":" + act}
                                        for label, act in row] for row in rows]}
-        content = f"<b>{HEADINGS[section]}</b>\n\n"
+        heading = "ПКПульт" if section == "home" else f"ПКПульт · {HEADINGS[section]}"
+        content = f"<b>{heading}</b>\n\n"
         if note:
             content += html.escape(note) + "\n\n"
         content += html.escape(description)
@@ -291,7 +269,7 @@ class Panel:
                 self.owner = sender
                 self.load_shortcuts()
                 self.pin = ""
-                print("Аккаунт привязан.", flush=True)
+                self.report("Аккаунт привязан.")
                 self.show("home", note="Подключено к ПК.")
             elif command.startswith(("/start", "/pair")):
                 self.send(sender, "Для подключения скопируйте актуальную команду /pair из окна программы на ПК.")
@@ -308,7 +286,7 @@ class Panel:
         elif cmd == "/addsite" and len(parts) == 2:
             self.add_site(parts[1])
         elif cmd.startswith("/"):
-            sections = {"/help": "help", "/happ": "happ", "/sites": "sites",
+            sections = {"/sites": "sites",
                         "/apps": "apps", "/addsite": "newsite"}
             self.show(sections.get(cmd, "home"))
         elif self.section == "newsite" and time.monotonic() < self.expires:
@@ -423,76 +401,21 @@ class Panel:
             self.show(action, msg_id)
 
 
-def replace_at_start():
+def run_bot(token, save, report):
     import msvcrt
-
-    print("Сохранённый бот подключится через 7 секунд.\n"
-          "[Enter] Подключиться сейчас    [2] Перезаписать токен", flush=True)
-    deadline = time.monotonic() + 7
-    while time.monotonic() < deadline:
-        if msvcrt.kbhit():
-            key = msvcrt.getwch()
-            if key == "\x03":
-                raise KeyboardInterrupt
-            if key == "2":
-                return True
-            if key == "\r":
-                break
-        time.sleep(0.05)
-    return False
-
-
-def connect_bot():
+    import pythoncom
+    pythoncom.CoInitialize()
     try:
-        saved = token_store.read_token()
-    except (OSError, ValueError, ImportError) as exc:
-        print(f"{exc} Можно ввести токен вручную.")
-        saved = None
-
-    replacing = bool(saved) and replace_at_start()
-    token = None if replacing else saved
-    from_store = bool(token)
-    while True:
-        if not token:
-            token = getpass.getpass("Токен от @BotFather (ввод скрыт): ").strip()
-        try:
-            api = Telegram(token)
-            print("Проверяю токен через api.telegram.org…", flush=True)
-            me = api.startup_call("getMe")
-            break
-        except ValueError as exc:
-            print(exc)
-        except TelegramError as exc:
-            if exc.code not in (401, 404):
-                raise
-            print(exc)
-        if from_store:
-            print("Введите действующий токен. После проверки можно будет сохранить его.")
-        token = None
-        from_store = False
-
-    print(f"Токен принят для @{me['username']}.")
-    if from_store:
-        return api, me, None
-    if not replacing:
-        while True:
-            choice = input("Сохранить токен для следующих запусков? "
-                           "[1] Сохранить   [2 или Enter] Только сейчас: ").strip()
-            if choice in ("1", "2", ""):
-                break
-        if choice != "1":
-            return api, me, None
-    return api, me, token
+        serve_bot(token, save, report, msvcrt)
+    finally:
+        pythoncom.CoUninitialize()
 
 
-def run():
-    if sys.platform != "win32":
-        raise ValueError("Для запуска нужна Windows 10 или 11 x64.")
-    import msvcrt
+def serve_bot(token, save, report, msvcrt):
     apps = pc.applications()
-    print("ПУЛЬТ ПК  ·  Telegram\nЗакройте окно или нажмите Ctrl+C для остановки.")
-    print(f"Процесс для списка VPN в Happ (PID {os.getpid()}):\n{process_path()}", flush=True)
-    api, me, token_to_save = connect_bot()
+    api = Telegram(token)
+    report("Проверяю токен…")
+    me = api.startup_call("getMe", report=report)
     folder = Path(os.environ["LOCALAPPDATA"]) / "TelegramPCPanel" / str(me["id"])
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "running.lock").open("a+b") as lock:
@@ -501,17 +424,16 @@ def run():
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
             raise ValueError("Этот бот уже открыт на ПК. Используйте первое окно.") from None
-        panel = Panel(api, folder / "owner.txt", apps)
-        print("Подключаю получение команд…", flush=True)
-        api.startup_call("deleteWebhook", drop_pending_updates=True)
-        if token_to_save:
+        panel = Panel(api, folder / "owner.txt", apps, report)
+        report("Подключаю получение команд…")
+        api.startup_call("deleteWebhook", report=report, drop_pending_updates=True)
+        if save:
             try:
-                token_store.write_token(token_to_save, me["username"])
-                print("Токен сохранён для следующих запусков.")
+                token_store.write_token(token, me["username"])
+                report("Токен сохранён для следующих запусков.")
             except (OSError, ImportError):
-                print("Windows не сохранила токен. Бот продолжит работу в этом сеансе.")
-            token_to_save = None
-        print(f"Откройте в Telegram: https://t.me/{me['username']}", flush=True)
+                report("Windows не сохранила токен. Бот продолжит работу в этом сеансе.")
+        report(f"ПКПульт подключён к @{me['username']}.")
         offset = 0
         while True:
             panel.pairing_code()
@@ -525,23 +447,11 @@ def run():
                     except TelegramError as exc:
                         if exc.code not in (400, 403):
                             raise
-                        print("Ответ в чат не доставлен. Для новой панели отправьте /start.")
+                        report("Ответ в чат не доставлен. Для новой панели отправьте /start.")
             except TelegramError as exc:
                 if not exc.retryable:
                     raise
                 panel.buttons = {}
-                print(f"{exc} Повтор через {max(exc.delay, 3)} с. После восстановления отправьте /start.", flush=True)
+                report(f"{exc} Повтор через {max(exc.delay, 3)} с. После восстановления отправьте /start.")
                 time.sleep(max(exc.delay, 3))
 
-
-if __name__ == "__main__":
-    try:
-        run()
-    except KeyboardInterrupt:
-        print("\nПульт остановлен.")
-    except TelegramError as error:
-        print(f"Подключение остановлено. {error}")
-        sys.exit(1)
-    except (ValueError, OSError, ImportError) as error:
-        print(f"Запуск прерван. {error}")
-        sys.exit(1)

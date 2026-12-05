@@ -26,7 +26,10 @@ def main():
     env = os.environ.copy()
     env.pop("__PYVENV_LAUNCHER__", None)
     env["PATH"] = str(runtime) + os.pathsep + env.get("PATH", "")
-    return subprocess.call([str(target), str(root / "panel.py")], env=env)
+    subprocess.Popen([str(target), str(root / "desktop.py")], env=env,
+                     creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
 
 
 if __name__ == "__main__":
