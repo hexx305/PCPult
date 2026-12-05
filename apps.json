@@ -1,0 +1,5 @@
+{
+  "Блокнот": "%SystemRoot%/System32/notepad.exe",
+  "Калькулятор": "%SystemRoot%/System32/calc.exe",
+  "Проводник": "%SystemRoot%/explorer.exe"
+}

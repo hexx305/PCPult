@@ -1,0 +1,5 @@
+pycaw==20251023
+screen-brightness-control==0.27.2
+winrt-Windows.Devices.Radios==3.2.1
+winrt-Windows.Foundation==3.2.1
+winrt-Windows.Foundation.Collections==3.2.1
