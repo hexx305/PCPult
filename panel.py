@@ -1,3 +1,4 @@
+import ctypes
 import getpass
 import hmac
 import html
@@ -109,7 +110,27 @@ HOME = [
 BACK = [("‹ В меню", "home")]
 HEADINGS = {"apps": "Приложения", "volume": "Громкость", "light": "Яркость",
             "bluetooth": "Bluetooth", "power": "Питание", "help": "Подсказки",
-            "confirm": "Выключить компьютер?", "home": "Пульт ПК"}
+            "happ": "VPN для бота в Happ", "confirm": "Выключить компьютер?", "home": "Пульт ПК"}
+
+
+def process_path():
+    # sys.executable may point to a venv launcher even when another image owns the socket.
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetModuleFileNameW(None, buffer, len(buffer))
+    return Path(buffer.value) if 0 < length < len(buffer) else Path(sys.executable)
+
+
+def happ_guide():
+    image = process_path()
+    return (
+        "1. На ПК откройте Happ → Настройки → Настройки прокси для приложений. "
+        "Выберите режим, в котором только отмеченные приложения идут через прокси. "
+        "Режим «напрямую» выводит отмеченные программы из VPN.\n\n"
+        f"2. Нажмите «Добавить» → «Выбрать…» и укажите файл процесса бота:\n{image}\n"
+        f"Также можно выбрать {image.name} из списка запущенных процессов. PID сейчас {os.getpid()}.\n\n"
+        "3. Сохраните список и переподключите Happ. Оставьте выбранный режим и отправьте /start боту. "
+        "Если появилось меню, бот снова на связи. Маршрут можно проверить в журнале подключений Happ."
+    )
 
 
 class Panel:
@@ -141,6 +162,9 @@ class Panel:
         elif section == "help":
             description = ("Кнопка «‹ В меню» возвращает на главный экран. Команда /start открывает новую панель.\n\n"
                            "Команды работают, пока ПК включён, подключён к интернету и окно бота открыто.")
+            rows = [[("Настроить VPN в Happ", "happ")]]
+        elif section == "happ":
+            description = happ_guide()
         elif section == "apps":
             description = "Нажмите название для запуска на ПК."
             entries = [(name, f"app/{i}") for i, (name, _) in enumerate(self.apps)]
@@ -223,13 +247,16 @@ class Panel:
             elif command.startswith(("/start", "/pair")):
                 self.send(sender, "Для подключения скопируйте актуальную команду /pair из окна программы на ПК.")
         elif sender == self.owner:
-            self.show("help" if command == "/help" else "home")
+            self.show({"/help": "help", "/happ": "happ"}.get(command, "home"))
 
     def act(self, action, msg_id):
         if action.startswith("app/"):
             name, path = self.apps[int(action.split("/")[1])]
             try:
-                pc.launch(path)
+                if path is None:
+                    pc.launch_builtin(name)
+                else:
+                    pc.launch(path)
                 note = f"Команда запуска «{name}» отправлена."
             except (OSError, pc.DeviceError) as exc:
                 note = str(exc) if isinstance(exc, pc.DeviceError) else "Windows не смогла открыть файл."
@@ -258,6 +285,7 @@ def run():
     import msvcrt
     apps = pc.applications()
     print("ПУЛЬТ ПК  ·  Telegram\nЗакройте окно или нажмите Ctrl+C для остановки.")
+    print(f"Процесс для списка VPN в Happ (PID {os.getpid()}):\n{process_path()}", flush=True)
     api = Telegram(getpass.getpass("Токен от @BotFather (ввод скрыт): ").strip())
     print("Проверяю токен через api.telegram.org…", flush=True)
     me = api.startup_call("getMe")

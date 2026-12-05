@@ -10,6 +10,14 @@ class DeviceError(Exception):
     pass
 
 
+# Only these locally defined programs may use automatic Windows app discovery.
+BUILTINS = {
+    "Spotify": ("%APPDATA%/Spotify/Spotify.exe",),
+    "Telegram Desktop": ("%APPDATA%/Telegram Desktop/Telegram.exe",),
+    "Steam": ("%ProgramFiles(x86)%/Steam/steam.exe", "%ProgramFiles%/Steam/steam.exe"),
+}
+
+
 def applications():
     data = json.loads(Path(__file__).with_name("apps.json").read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict) or not 1 <= len(data) <= 24:
@@ -22,7 +30,42 @@ def applications():
         if not path.is_absolute() or path.suffix.lower() != ".exe" or path.drive.startswith("\\\\"):
             raise ValueError(f"Укажите полный локальный путь к .exe для «{name}».")
         apps.append((name, path))
+    configured = {name.casefold() for name, _ in apps}
+    apps.extend((name, None) for name in BUILTINS if name.casefold() not in configured)
     return apps
+
+
+def launch_builtin(name):
+    for candidate in BUILTINS[name]:
+        path = Path(os.path.expandvars(candidate))
+        if path.is_file():
+            launch(path)
+            return
+    # The Start menu knows both Store apps and desktop apps installed on other drives.
+    # The script is constant. The selector comes from BUILTINS, never from chat.
+    env = dict(os.environ, PCPANEL_APP=name)
+    script = (
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+        "$n=$env:PCPANEL_APP; Get-StartApps | Where-Object { "
+        "$_.Name -eq $n -or "
+        "($n -eq 'Spotify' -and $_.AppID -like 'SpotifyAB.SpotifyMusic_*!*') -or "
+        "($n -eq 'Telegram Desktop' -and ($_.Name -eq 'Telegram' -or "
+        "$_.AppID -like 'TelegramMessengerLLP.TelegramDesktop_*!*')) "
+        "} | Select-Object -First 1 -ExpandProperty AppID"
+    )
+    system_root = Path(os.environ["SystemRoot"])
+    powershell = system_root / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+                                capture_output=True, timeout=12, env=env)
+        app_id = result.stdout.decode("utf-8-sig").strip()
+        if result.returncode == 0 and app_id and "\n" not in app_id:
+            subprocess.Popen([str(system_root / "explorer.exe"), "shell:AppsFolder\\" + app_id])
+            return
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        pass
+    raise DeviceError(f"Не удалось найти или открыть «{name}». Установите приложение или "
+                      f"задайте путь к его .exe под именем «{name}» в apps.json.")
 
 
 def launch(path):

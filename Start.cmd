@@ -14,7 +14,7 @@ if not exist "wheels\*.whl" goto incomplete
 if errorlevel 1 goto failed
 type nul > ".venv\panel-offline-v1.ready"
 :start
-".venv\Scripts\python.exe" panel.py
+".venv\Scripts\python.exe" start_panel.py
 pause
 exit /b
 :missing
