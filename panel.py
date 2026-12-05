@@ -17,6 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
 
+import token_store
 import windows_pc as pc
 from shortcuts import Shortcuts, website
 
@@ -422,6 +423,68 @@ class Panel:
             self.show(action, msg_id)
 
 
+def replace_at_start():
+    import msvcrt
+
+    print("Сохранённый бот подключится через 7 секунд.\n"
+          "[Enter] Подключиться сейчас    [2] Перезаписать токен", flush=True)
+    deadline = time.monotonic() + 7
+    while time.monotonic() < deadline:
+        if msvcrt.kbhit():
+            key = msvcrt.getwch()
+            if key == "\x03":
+                raise KeyboardInterrupt
+            if key == "2":
+                return True
+            if key == "\r":
+                break
+        time.sleep(0.05)
+    return False
+
+
+def connect_bot():
+    try:
+        saved = token_store.read_token()
+    except (OSError, ValueError, ImportError) as exc:
+        print(f"{exc} Можно ввести токен вручную.")
+        saved = None
+
+    replacing = bool(saved) and replace_at_start()
+    token = None if replacing else saved
+    from_store = bool(token)
+    while True:
+        if not token:
+            token = getpass.getpass("Токен от @BotFather (ввод скрыт): ").strip()
+        try:
+            api = Telegram(token)
+            print("Проверяю токен через api.telegram.org…", flush=True)
+            me = api.startup_call("getMe")
+            break
+        except ValueError as exc:
+            print(exc)
+        except TelegramError as exc:
+            if exc.code not in (401, 404):
+                raise
+            print(exc)
+        if from_store:
+            print("Введите действующий токен. После проверки можно будет сохранить его.")
+        token = None
+        from_store = False
+
+    print(f"Токен принят для @{me['username']}.")
+    if from_store:
+        return api, me, None
+    if not replacing:
+        while True:
+            choice = input("Сохранить токен для следующих запусков? "
+                           "[1] Сохранить   [2 или Enter] Только сейчас: ").strip()
+            if choice in ("1", "2", ""):
+                break
+        if choice != "1":
+            return api, me, None
+    return api, me, token
+
+
 def run():
     if sys.platform != "win32":
         raise ValueError("Для запуска нужна Windows 10 или 11 x64.")
@@ -429,9 +492,7 @@ def run():
     apps = pc.applications()
     print("ПУЛЬТ ПК  ·  Telegram\nЗакройте окно или нажмите Ctrl+C для остановки.")
     print(f"Процесс для списка VPN в Happ (PID {os.getpid()}):\n{process_path()}", flush=True)
-    api = Telegram(getpass.getpass("Токен от @BotFather (ввод скрыт): ").strip())
-    print("Проверяю токен через api.telegram.org…", flush=True)
-    me = api.startup_call("getMe")
+    api, me, token_to_save = connect_bot()
     folder = Path(os.environ["LOCALAPPDATA"]) / "TelegramPCPanel" / str(me["id"])
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "running.lock").open("a+b") as lock:
@@ -441,8 +502,15 @@ def run():
         except OSError:
             raise ValueError("Этот бот уже открыт на ПК. Используйте первое окно.") from None
         panel = Panel(api, folder / "owner.txt", apps)
-        print("Токен принят. Подключаю получение команд…", flush=True)
+        print("Подключаю получение команд…", flush=True)
         api.startup_call("deleteWebhook", drop_pending_updates=True)
+        if token_to_save:
+            try:
+                token_store.write_token(token_to_save, me["username"])
+                print("Токен сохранён для следующих запусков.")
+            except (OSError, ImportError):
+                print("Windows не сохранила токен. Бот продолжит работу в этом сеансе.")
+            token_to_save = None
         print(f"Откройте в Telegram: https://t.me/{me['username']}", flush=True)
         offset = 0
         while True:
