@@ -5,9 +5,12 @@ import json
 import os
 import re
 import secrets
+import socket
+import ssl
 import sys
 import subprocess
 import time
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -17,10 +20,48 @@ import windows_pc as pc
 
 
 class TelegramError(Exception):
-    def __init__(self, code, delay=3):
-        super().__init__(f"Telegram · код {code}")
+    def __init__(self, code, detail, retryable=False, delay=3):
+        super().__init__(detail)
         self.code = code
+        self.retryable = retryable
         self.delay = delay
+
+
+def network_error(exc):
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return TelegramError(0, "[TLS] Не удалось проверить сертификат. Проверьте дату и время Windows. "
+                                "Если сеть использует HTTPS-прокси, уточните настройки у администратора.")
+    if isinstance(reason, ssl.SSLError):
+        return TelegramError(0, "[TLS] Не удалось установить защищённое соединение с Telegram. "
+                                "Проверьте параметры прокси и доступ к api.telegram.org с этого ПК.")
+    if isinstance(reason, socket.gaierror):
+        return TelegramError(0, "[DNS] Не удалось определить адрес Telegram или настроенного прокси. "
+                                "Проверьте доступ к api.telegram.org с этого ПК.", True)
+    if isinstance(reason, TimeoutError) or getattr(reason, "winerror", None) == 10060:
+        return TelegramError(0, "[TIMEOUT] Время ожидания ответа Telegram истекло. "
+                                "Откройте https://api.telegram.org в браузере на этом ПК.", True)
+    if isinstance(reason, ConnectionRefusedError):
+        return TelegramError(0, "[CONNECT] Соединение отклонено. Проверьте параметры сети и прокси Windows.", True)
+    if "tunnel connection failed: 407" in str(reason).lower():
+        return TelegramError(407, "[HTTP 407] Настроенный прокси требует авторизации. Проверьте его параметры.")
+    if isinstance(reason, (ValueError, KeyError, TypeError)):
+        return TelegramError(0, "[RESPONSE] Получен неожиданный ответ. Проверьте, требует ли сеть входа в браузере.")
+    return TelegramError(0, "[NETWORK] Соединение с Telegram прервано. Проверьте доступ к api.telegram.org "
+                            "с этого ПК и настройки прокси Windows.", True)
+
+
+def http_error(code, delay):
+    hints = {
+        401: "Telegram отклонил токен. Скопируйте действующий токен этого бота у @BotFather целиком.",
+        404: "Метод бота не найден. Проверьте, что вставили действующий токен от @BotFather целиком.",
+        403: "Доступ запрещён. Проверьте доступ к API Telegram с этого ПК.",
+        407: "Сетевой прокси требует авторизации. Проверьте его параметры.",
+        409: "Другой экземпляр уже получает команды. Остановите его.",
+        429: "Telegram просит сделать паузу перед следующим запросом.",
+    }
+    hint = hints.get(code, "Сервер временно недоступен." if code >= 500 else "Запрос отклонён.")
+    return TelegramError(code, f"[HTTP {code}] {hint}", code in (408, 429) or 500 <= code < 600, delay)
 
 
 class Telegram:
@@ -38,11 +79,25 @@ class Telegram:
         except HTTPError as exc:
             try:
                 delay = int(json.load(exc).get("parameters", {}).get("retry_after", 3))
-            except (TypeError, ValueError):
+            except (AttributeError, TypeError, ValueError, OSError, HTTPException):
                 delay = 3
-            raise TelegramError(exc.code, delay) from None
-        except (URLError, OSError, ValueError):
-            raise TelegramError(0) from None
+            finally:
+                exc.close()
+            raise http_error(exc.code, max(1, delay)) from None
+        except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
+            raise network_error(exc) from None
+
+    def startup_call(self, method, **fields):
+        # Only startup operations are retried. Never replay a PC command.
+        for attempt in range(1, 4):
+            try:
+                return self.call(method, **fields)
+            except TelegramError as exc:
+                if not exc.retryable or attempt == 3:
+                    raise
+                delay = max(exc.delay, 3 * attempt)
+                print(f"{exc} Повтор {attempt + 1}/3 через {delay} с.", flush=True)
+                time.sleep(delay)
 
 
 HOME = [
@@ -204,7 +259,8 @@ def run():
     apps = pc.applications()
     print("ПУЛЬТ ПК  ·  Telegram\nЗакройте окно или нажмите Ctrl+C для остановки.")
     api = Telegram(getpass.getpass("Токен от @BotFather (ввод скрыт): ").strip())
-    me = api.call("getMe")
+    print("Проверяю токен через api.telegram.org…", flush=True)
+    me = api.startup_call("getMe")
     folder = Path(os.environ["LOCALAPPDATA"]) / "TelegramPCPanel" / str(me["id"])
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "running.lock").open("a+b") as lock:
@@ -214,7 +270,8 @@ def run():
         except OSError:
             raise ValueError("Этот бот уже открыт на ПК. Используйте первое окно.") from None
         panel = Panel(api, folder / "owner.txt", apps)
-        api.call("deleteWebhook", drop_pending_updates=True)
+        print("Токен принят. Подключаю получение команд…", flush=True)
+        api.startup_call("deleteWebhook", drop_pending_updates=True)
         print(f"Откройте в Telegram: https://t.me/{me['username']}", flush=True)
         offset = 0
         while True:
@@ -231,10 +288,10 @@ def run():
                             raise
                         print("Ответ в чат не доставлен. Для новой панели отправьте /start.")
             except TelegramError as exc:
-                if exc.code in (401, 404, 409):
+                if not exc.retryable:
                     raise
                 panel.buttons = {}
-                print("Нет связи с Telegram. Повторяю подключение. После восстановления отправьте /start.")
+                print(f"{exc} Повтор через {max(exc.delay, 3)} с. После восстановления отправьте /start.", flush=True)
                 time.sleep(max(exc.delay, 3))
 
 
@@ -244,9 +301,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nПульт остановлен.")
     except TelegramError as error:
-        print({401: "Telegram отклонил токен.", 404: "Проверьте токен.",
-               409: "Другой экземпляр уже получает команды. Остановите его."}.get(
-                   error.code, "Не удалось подключиться к Telegram. Проверьте интернет и запустите снова."))
+        print(f"Подключение остановлено. {error}")
         sys.exit(1)
     except (ValueError, OSError, ImportError) as error:
         print(f"Запуск прерван. {error}")
