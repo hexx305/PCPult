@@ -5,6 +5,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from shortcuts import website
+
 
 class DeviceError(Exception):
     pass
@@ -60,12 +62,62 @@ def launch_builtin(name):
                                 capture_output=True, timeout=12, env=env)
         app_id = result.stdout.decode("utf-8-sig").strip()
         if result.returncode == 0 and app_id and "\n" not in app_id:
-            subprocess.Popen([str(system_root / "explorer.exe"), "shell:AppsFolder\\" + app_id])
+            launch_start_app(app_id)
             return
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
         pass
     raise DeviceError(f"Не удалось найти или открыть «{name}». Установите приложение или "
                       f"задайте путь к его .exe под именем «{name}» в apps.json.")
+
+
+def installed_apps():
+    system = Path(os.environ["SystemRoot"])
+    shell = system / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+              "$ErrorActionPreference='Stop'; "
+              "ConvertTo-Json -Compress -InputObject @(Get-StartApps | Select-Object Name, AppID)")
+    try:
+        result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                                capture_output=True, timeout=15, check=True)
+        items = json.loads(result.stdout.decode("utf-8-sig"))
+        return sorted(((item["Name"], item["AppID"]) for item in items
+                       if isinstance(item.get("Name"), str) and item["Name"].strip()
+                       and isinstance(item.get("AppID"), str) and item["AppID"].strip()),
+                      key=lambda pair: pair[0].casefold())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise DeviceError("Windows не вернула список «Пуск». Откройте раздел ещё раз.") from exc
+
+
+def launch_start_app(app_id):
+    explorer = Path(os.environ["SystemRoot"]) / "explorer.exe"
+    subprocess.Popen([str(explorer), "shell:AppsFolder\\" + app_id])
+
+
+def firefox_path():
+    import winreg
+    key_name = r"Software\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, key_name, 0, winreg.KEY_READ | view) as key:
+                    value, _ = winreg.QueryValueEx(key, None)
+                path = Path(os.path.expandvars(value.strip('"')))
+                if path.is_absolute() and path.name.lower() == "firefox.exe" and path.is_file():
+                    return path
+            except OSError:
+                continue
+    paths = ("%ProgramFiles%/Mozilla Firefox/firefox.exe", "%ProgramFiles(x86)%/Mozilla Firefox/firefox.exe",
+             "%LOCALAPPDATA%/Mozilla Firefox/firefox.exe", "%LOCALAPPDATA%/Microsoft/WindowsApps/firefox.exe")
+    for value in paths:
+        path = Path(os.path.expandvars(value))
+        if path.is_file():
+            return path
+    raise DeviceError("Firefox не найден на ПК. Установите Firefox и повторите команду.")
+
+
+def open_website(url):
+    address = website(url)
+    subprocess.Popen([str(firefox_path()), "-new-tab", address], close_fds=True)
 
 
 def launch(path):

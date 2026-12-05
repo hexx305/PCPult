@@ -14,10 +14,11 @@ import time
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
 
 import windows_pc as pc
+from shortcuts import Shortcuts, website
 
 
 class TelegramError(Exception):
@@ -102,13 +103,14 @@ class Telegram:
 
 
 HOME = [
-    [("Приложения", "apps")],
+    [("Приложения", "apps"), ("Сайты · Firefox", "sites")],
     [("Громкость", "volume"), ("Яркость", "light")],
     [("Bluetooth", "bluetooth"), ("Питание", "power")],
     [("Подсказки", "help")],
 ]
 BACK = [("‹ В меню", "home")]
-HEADINGS = {"apps": "Приложения", "volume": "Громкость", "light": "Яркость",
+HEADINGS = {"sites": "Сайты · Firefox", "newsite": "Добавить сайт", "choose": "Приложения из «Пуска»",
+            "apps": "Приложения", "volume": "Громкость", "light": "Яркость",
             "bluetooth": "Bluetooth", "power": "Питание", "help": "Подсказки",
             "happ": "VPN для бота в Happ", "confirm": "Выключить компьютер?", "home": "Пульт ПК"}
 
@@ -133,17 +135,42 @@ def happ_guide():
     )
 
 
+def menu_page(entries, page, section):
+    size = 10
+    last = max(0, (len(entries) - 1) // size)
+    page = max(0, min(page, last))
+    visible = entries[page * size:(page + 1) * size]
+    rows = [visible[i:i+2] for i in range(0, len(visible), 2)]
+    nav = []
+    if page:
+        nav.append(("‹ Назад", f"page:{section}:{page-1}"))
+    if page < last:
+        nav.append(("Далее ›", f"page:{section}:{page+1}"))
+    if nav:
+        rows.append(nav)
+    return rows
+
+
 class Panel:
     def __init__(self, api, owner_file, apps):
         self.api = api
         self.owner_file = owner_file
         self.owner = int(owner_file.read_text()) if owner_file.exists() else None
+        self.shortcuts = None
+        if self.owner is not None:
+            self.load_shortcuts()
+        self.candidates = []
+        self.section = None
         self.apps = apps
         self.pin = ""
         self.pin_expires = 0
         self.buttons = {}
         self.active_id = None
         self.expires = 0
+
+    def load_shortcuts(self):
+        path = self.owner_file.with_name(f"shortcuts-{self.owner}.json")
+        self.shortcuts = Shortcuts(path)
 
     def pairing_code(self):
         if self.owner is None and time.monotonic() >= self.pin_expires:
@@ -154,7 +181,7 @@ class Panel:
     def send(self, chat, text):
         return self.api.call("sendMessage", chat_id=chat, text=text)
 
-    def show(self, section, message_id=None, note="", change=None):
+    def show(self, section, message_id=None, note="", change=None, page=0):
         rows = []
         if section == "home":
             description = "Выберите, чем управлять."
@@ -162,13 +189,32 @@ class Panel:
         elif section == "help":
             description = ("Кнопка «‹ В меню» возвращает на главный экран. Команда /start открывает новую панель.\n\n"
                            "Команды работают, пока ПК включён, подключён к интернету и окно бота открыто.")
+            description += "\n\n/open https://www.mozilla.org — открыть ссылку в Firefox. " \
+                           "/addsite — сохранить сайт. /addapp — выбрать приложение."
             rows = [[("Настроить VPN в Happ", "happ")]]
         elif section == "happ":
             description = happ_guide()
         elif section == "apps":
             description = "Нажмите название для запуска на ПК."
             entries = [(name, f"app/{i}") for i, (name, _) in enumerate(self.apps)]
-            rows = [entries[i:i+2] for i in range(0, len(entries), 2)]
+            entries += [(name, f"savedapp:{i}") for i, name in enumerate(self.shortcuts.data["apps"])]
+            rows = menu_page(entries, page, section) + [[("＋ Добавить приложение", "discover")]]
+        elif section == "choose":
+            description = ("Выберите приложение, чтобы добавить его кнопку." if self.candidates
+                           else "В меню «Пуск» нет новых приложений для добавления.")
+            entries = [(name[:60], f"pick:{i}") for i, (name, _) in enumerate(self.candidates)]
+            rows = menu_page(entries, page, section) + [[("‹ В приложения", "apps")]]
+        elif section == "sites":
+            entries = [(name, f"site:{i}") for i, name in enumerate(self.shortcuts.data["sites"])]
+            description = ("Нажмите на сайт, чтобы открыть его в Firefox на ПК." if entries else
+                           "Сохраните первый сайт, чтобы открывать его одной кнопкой.")
+            description += "\n\nДля разового открытия: /open https://www.mozilla.org"
+            rows = menu_page(entries, page, section) + [[("＋ Добавить сайт", "newsite")]]
+        elif section == "newsite":
+            description = ("Отправьте название и ссылку одним сообщением, например:\n"
+                           "Википедия https://ru.wikipedia.org\n\n"
+                           "Можно отправить только ссылку. Тогда кнопка получит имя сайта.")
+            rows = [[("Отмена", "sites")]]
         elif section in ("volume", "light", "bluetooth"):
             if section == "bluetooth":
                 description = "Отключение адаптера разорвёт связь с Bluetooth-мышью и наушниками."
@@ -208,6 +254,7 @@ class Panel:
             sent = self.api.call("editMessageText", message_id=message_id, **params)
         else:
             sent = self.api.call("sendMessage", **params)
+        self.section = section
         self.active_id = sent["message_id"]
         self.buttons = buttons
         self.expires = time.monotonic() + (30 if section == "confirm" else 900)
@@ -241,13 +288,90 @@ class Panel:
                 temp.write_text(str(sender), encoding="ascii")
                 os.replace(temp, self.owner_file)
                 self.owner = sender
+                self.load_shortcuts()
                 self.pin = ""
                 print("Аккаунт привязан.", flush=True)
                 self.show("home", note="Подключено к ПК.")
             elif command.startswith(("/start", "/pair")):
                 self.send(sender, "Для подключения скопируйте актуальную команду /pair из окна программы на ПК.")
         elif sender == self.owner:
-            self.show({"/help": "help", "/happ": "happ"}.get(command, "home"))
+            self.owner_message(command)
+
+    def owner_message(self, text):
+        parts = text.split(maxsplit=1)
+        cmd = parts[0] if parts else ""
+        if cmd == "/open":
+            self.open_site(parts[1] if len(parts) == 2 else "", None)
+        elif cmd == "/addapp":
+            self.discover(None)
+        elif cmd == "/addsite" and len(parts) == 2:
+            self.add_site(parts[1])
+        elif cmd.startswith("/"):
+            sections = {"/help": "help", "/happ": "happ", "/sites": "sites",
+                        "/apps": "apps", "/addsite": "newsite"}
+            self.show(sections.get(cmd, "home"))
+        elif self.section == "newsite" and time.monotonic() < self.expires:
+            self.add_site(text)
+        else:
+            self.show("home")
+
+    def add_site(self, text):
+        try:
+            fields = text.rsplit(maxsplit=1)
+            address = website(fields[-1] if fields else "")
+            name = fields[0].strip() if len(fields) == 2 else urlsplit(address).hostname
+            if len(name) > 60 or not name.isprintable():
+                raise ValueError("Введите название в одну строку длиной до 60 символов.")
+            self.shortcuts.add("sites", name, address)
+        except ValueError as exc:
+            self.show("newsite", note=str(exc))
+            return
+        except OSError:
+            self.show("newsite", note="Не удалось записать список на ПК. Проверьте свободное место.")
+            return
+        self.show("sites", note=f"Сохранено: {name}", page=(len(self.shortcuts.data["sites"]) - 1) // 10)
+
+    def open_site(self, url, msg_id):
+        try:
+            pc.open_website(url)
+            note = f"Ссылка отправлена в Firefox: {urlsplit(url).hostname}"
+        except (ValueError, pc.DeviceError) as exc:
+            note = str(exc)
+        except OSError:
+            note = "Windows не смогла запустить Firefox. Проверьте его установку."
+        self.show("sites", msg_id, note)
+
+    def discover(self, msg_id):
+        try:
+            installed = pc.installed_apps()
+        except pc.DeviceError as exc:
+            self.show("apps", msg_id, str(exc))
+            return
+        known_names = {name.casefold() for name, _ in self.apps}
+        known_ids = set(self.shortcuts.data["apps"].values())
+        self.candidates = [(name, app_id) for name, app_id in installed
+                           if name.casefold() not in known_names and app_id not in known_ids]
+        self.show("choose", msg_id)
+
+    def pick_app(self, index, msg_id):
+        name, app_id = self.candidates[index]
+        entries = self.shortcuts.data["apps"]
+        existing = {key.casefold() for key in entries}
+        label = name
+        number = 2
+        while label.casefold() in existing:
+            label = f"{name} ({number})"
+            number += 1
+        try:
+            self.shortcuts.add("apps", label, app_id)
+        except ValueError as exc:
+            self.show("apps", msg_id, str(exc))
+            return
+        except OSError:
+            self.show("apps", msg_id, "Не удалось записать список на ПК. Проверьте свободное место.")
+            return
+        page = (len(self.apps) + len(entries)) // 10
+        self.show("apps", msg_id, f"Добавлено: {label}", page=page)
 
     def act(self, action, msg_id):
         if action.startswith("app/"):
@@ -261,6 +385,25 @@ class Panel:
             except (OSError, pc.DeviceError) as exc:
                 note = str(exc) if isinstance(exc, pc.DeviceError) else "Windows не смогла открыть файл."
             self.show("apps", msg_id, note)
+        elif action == "discover":
+            self.discover(msg_id)
+        elif action.startswith("page:"):
+            _, section, page = action.split(":")
+            self.show(section, msg_id, page=int(page))
+        elif action.startswith("pick:"):
+            self.pick_app(int(action.split(":")[1]), msg_id)
+        elif action.startswith("site:"):
+            address = list(self.shortcuts.data["sites"].values())[int(action.split(":")[1])]
+            self.open_site(address, msg_id)
+        elif action.startswith("savedapp:"):
+            index = int(action.split(":")[1])
+            name, app_id = list(self.shortcuts.data["apps"].items())[index]
+            try:
+                pc.launch_start_app(app_id)
+                note = f"Команда запуска «{name}» отправлена."
+            except OSError:
+                note = "Windows не смогла открыть приложение."
+            self.show("apps", msg_id, note, page=(len(self.apps) + index) // 10)
         elif action == "off":
             self.api.call("editMessageText", chat_id=self.owner, message_id=msg_id,
                           text="Выключение подтверждено. Передаю команду Windows.",
